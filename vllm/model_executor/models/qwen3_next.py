@@ -4,8 +4,11 @@
 
 from collections.abc import Iterable
 from itertools import islice
+from typing import Optional
 
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from einops import rearrange
 from torch import nn
 from transformers.activations import ACT2FN
@@ -95,6 +98,283 @@ logger = init_logger(__name__)
 
 KVCache = tuple[torch.Tensor, torch.Tensor]
 
+
+class HPURMSNormGated(nn.Module):
+
+    def __init__(
+        self,
+        hidden_size,
+        eps: float = 1e-5,
+        group_size: Optional[int] = None,
+        norm_before_gate: bool = False,
+        dtype: Optional[torch.dtype] = None,
+    ):
+        """
+        If group_size is not None, we do GroupNorm with each group having
+        group_size elements. group_size=None is equivalent to
+        group_size=hidden_size (i.e. there's only 1 group).
+        """
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.empty(hidden_size))
+        self.register_parameter("bias", None)
+        self.group_size = group_size
+        self.norm_before_gate = norm_before_gate
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        torch.nn.init.ones_(self.weight)
+
+    def forward(self, hidden_states, gate=None):
+        """
+        If z is not None, we do norm(x) * silu(z)
+        if norm_before_gate, else norm(x * silu(z))
+        """
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        # Norm before gate
+        hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
+        hidden_states = self.weight * hidden_states.to(input_dtype)
+        hidden_states = hidden_states * F.silu(gate.to(torch.float32))
+
+        return hidden_states.to(input_dtype)
+
+
+def torch_chunk_gated_delta_rule(
+    query,
+    key,
+    value,
+    g,
+    beta,
+    eye_constant,
+    chunk_size=64,
+    initial_state=None,
+    output_final_state=True,
+    use_qk_l2norm_in_kernel=True,
+):
+    initial_dtype = query.dtype
+    # print(f"initial_dtype in chunk rule: {initial_dtype}")
+    if use_qk_l2norm_in_kernel:
+        head_dim = query.size(-1)
+        inv_scale = head_dim**-0.5
+        query = F.rms_norm(query, (head_dim, ), eps=1e-6) * inv_scale
+        key = F.rms_norm(key, (head_dim, ), eps=1e-6) * inv_scale
+    query, key, value, beta, g = [
+        x.transpose(1, 2).contiguous().to(torch.float32)
+        for x in (query, key, value, beta, g)
+    ]
+
+    batch_size, num_heads, sequence_length, k_head_dim = key.shape
+    v_head_dim = value.shape[-1]
+    pad_size = (chunk_size - sequence_length % chunk_size) % chunk_size
+    if pad_size > 0:
+        query = F.pad(query, (0, 0, 0, pad_size))
+        key = F.pad(key, (0, 0, 0, pad_size))
+        value = F.pad(value, (0, 0, 0, pad_size))
+        beta = F.pad(beta, (0, pad_size))
+        g = F.pad(g, (0, pad_size))
+    tot_len = sequence_length + pad_size
+    scale = 1 / (query.shape[-1]**0.5)
+    query = query * scale
+
+    v_beta = value * beta.unsqueeze(-1)
+    k_beta = key * beta.unsqueeze(-1)
+    # reshape to chunks
+    query, key, value, k_beta, v_beta = [
+        x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1])
+        for x in (query, key, value, k_beta, v_beta)
+    ]
+    g = g.reshape(g.shape[0], g.shape[1], -1, chunk_size)
+    mask = torch.triu(torch.ones(chunk_size,
+                                 chunk_size,
+                                 dtype=torch.bool,
+                                 device=query.device),
+                      diagonal=0)
+
+    # chunk decay
+    g = g.cumsum(dim=-1)
+    g_exp = g.exp()
+    decay_mask = ((g.unsqueeze(-1) -
+                   g.unsqueeze(-2)).tril().exp().float()).tril()
+    attn = -((torch.matmul(k_beta.contiguous(),
+                           key.transpose(-1, -2).contiguous())) *
+             decay_mask).masked_fill(mask, 0)
+    for i in range(1, chunk_size):
+        row = attn[..., i, :i].contiguous()
+        sub = attn[..., :i, :]
+        attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)[..., :i]
+    attn = attn + eye_constant
+    value = attn @ v_beta
+    k_cumdecay = attn @ (k_beta * g_exp.unsqueeze(-1))
+    last_recurrent_state = (torch.zeros(batch_size, num_heads, k_head_dim,
+                                        v_head_dim).to(value) if initial_state
+                            is None else initial_state.to(value))
+    core_attn_out = torch.zeros_like(value)
+    mask = torch.tril(torch.ones(chunk_size,
+                                 chunk_size,
+                                 dtype=torch.bool,
+                                 device=query.device),
+                      diagonal=0)
+    mask = mask.view(1, 1, 1, chunk_size, chunk_size)
+    attn = (query @ key.transpose(-1, -2)) * decay_mask * mask
+    qg = query * g_exp[..., None]
+    delta_g_exp = (g[:, :, :, -1, None] - g).exp()[..., None]
+    k_term = (key * delta_g_exp)
+
+    # for each chunk
+    for i in range(0, tot_len // chunk_size):
+        v_prime = (k_cumdecay[:, :, i]) @ last_recurrent_state
+        v_new = value[:, :, i] - v_prime
+        attn_inter = qg[:, :, i] @ last_recurrent_state
+        core_attn_out[:, :, i] = attn_inter + attn[:, :, i] @ v_new
+        last_recurrent_state = (
+            last_recurrent_state * g_exp[:, :, i, -1, None, None] +
+            k_term[:, :, i].transpose(-1, -2) @ v_new)
+
+    if not output_final_state:
+        last_recurrent_state = None
+    else:
+        last_recurrent_state = last_recurrent_state.to(initial_dtype)
+    core_attn_out = core_attn_out.reshape(core_attn_out.shape[0],
+                                          core_attn_out.shape[1], -1,
+                                          core_attn_out.shape[-1])
+    core_attn_out = core_attn_out[:, :, :sequence_length]
+    core_attn_out = core_attn_out.transpose(1,
+                                            2).contiguous().to(initial_dtype)
+    return core_attn_out, last_recurrent_state
+
+
+def torch_recurrent_gated_delta_rule(
+    query,
+    key,
+    value,
+    g,
+    beta,
+    recurrent_state,
+    output_final_state=True,
+    use_qk_l2norm_in_kernel=True,
+):
+    initial_dtype = query.dtype
+    # print(f"initial_dtype in delta rule: {initial_dtype}")
+    # print(f"shape in recurrent rule: {query.shape}, {key.shape}, {value.shape}, {g.shape}, {beta.shape}, {recurrent_state.shape}")
+    if use_qk_l2norm_in_kernel:
+        head_dim = query.size(-1)
+        inv_scale = head_dim**-0.5
+        query = F.rms_norm(query, (head_dim, ), eps=1e-6) * inv_scale
+        key = F.rms_norm(key, (head_dim, ), eps=1e-6) * inv_scale
+    query, key, value, beta, g = [
+        x.transpose(1, 2).contiguous().to(torch.float32)
+        for x in (query, key, value, beta, g)
+    ]
+
+    batch_size, num_heads, sequence_length, k_head_dim = key.shape
+    v_head_dim = value.shape[-1]
+    scale = 1 / (query.shape[-1]**0.5)
+    query = query * scale
+
+    recurrent_state = recurrent_state.to(value)
+
+    actual_token_nums = recurrent_state.shape[0]
+    if sequence_length > 1 or actual_token_nums > 1:
+        core_attn_out = torch.zeros(batch_size, num_heads, sequence_length,
+                                    v_head_dim).to(value)
+        # you sure it's head?
+        for i in range(actual_token_nums):
+            recurrent_state_i = recurrent_state[i:i+1, :, :, :]
+            q_t = query[:, :, i]
+            k_t = key[:, :, i]
+            v_t = value[:, :, i]
+            g_t = g[:, :, i].exp().unsqueeze(-1).unsqueeze(-1)
+            beta_t = beta[:, :, i].unsqueeze(-1)
+
+            recurrent_state_i = recurrent_state_i * g_t
+            kv_mem = (recurrent_state_i * k_t.unsqueeze(-1)).sum(dim=-2)
+            delta = (v_t - kv_mem) * beta_t
+            recurrent_state_i = recurrent_state_i + k_t.unsqueeze(
+                -1) * delta.unsqueeze(-2)
+            core_attn_out[:, :, i] = (recurrent_state_i *
+                                      q_t.unsqueeze(-1)).sum(dim=-2)
+            recurrent_state[i:i+1, :, :, :] = recurrent_state_i
+    else:
+        q_t = query.squeeze(-2)
+        k_t = key.squeeze(-2)
+        v_t = value.squeeze(-2)
+        g_t = g.squeeze(-1).exp().unsqueeze(-1).unsqueeze(-1)
+        beta_t = beta
+
+        recurrent_state = recurrent_state * g_t
+        kv_mem = (recurrent_state * k_t.unsqueeze(-1)).sum(dim=-2)
+        delta = (v_t - kv_mem) * beta_t
+        recurrent_state.add_(k_t.unsqueeze(-1) * delta.unsqueeze(-2))
+        core_attn_out = (recurrent_state *
+                         q_t.unsqueeze(-1)).sum(dim=-2).unsqueeze(-2)
+
+    if not output_final_state:
+        recurrent_state = None
+    else:
+        recurrent_state = recurrent_state.to(initial_dtype)
+    core_attn_out = core_attn_out.transpose(1,
+                                            2).contiguous().to(initial_dtype)
+    return core_attn_out, recurrent_state
+
+def torch_causal_conv1d_update(x: torch.Tensor,
+                         conv_state: torch.Tensor,
+                         weight: torch.Tensor,
+                         bias: Optional[torch.Tensor] = None,
+                         conv_state_indices: Optional[torch.Tensor] = None):
+    """
+    x: (batch, dim) or (batch, seq, dim)
+    conv_state: (batch, state_len, dim), where state_len >= width - 1
+    weight: (dim, 1, width)
+    bias: (dim,)
+    cache_seqlens: (batch,), dtype int32.
+        If not None, the conv_state is treated as a circular buffer.
+        The conv_state will be updated by copying x to the conv_state 
+        starting at the index
+        @cache_seqlens % state_len.
+    conv_state_indices: (batch,), dtype int32
+        If not None, the conv_state is a larger tensor along the batch dim, 
+        and we are selecting the batch coords specified by conv_state_indices.
+        Useful for a continuous batching scenario.
+    pad_slot_id: int
+            if cache_indices is passed, lets the kernel identify padded 
+            entries that will not be processed, 
+            for example: cache_indices = [pad_slot_id, 1 ,20 ,pad_slot_id] 
+            in this case, the kernel will not process entries at 
+            indices 0 and 3
+    out: (batch, dim) or (batch, seq, dim)
+    """
+    initial_dtype = x.dtype
+    x = x.reshape(1, -1, x.shape[-1])
+    prev_conv_state = torch.index_select(conv_state,
+                                         dim=0,
+                                         index=conv_state_indices).transpose(1, 2)
+    # [1, dim, state_len + seq_len]
+    # print(f"x.shape in conv1d: {x.shape} {x.device}")
+    # print(f"prev_conv_state.shape in conv1d: {prev_conv_state.shape} {prev_conv_state.device}")
+    # print(f"weight.shape in conv1d: {weight.shape} {weight.device}")
+    x_t = x.transpose(1, 2)
+    decode_nums = conv_state_indices.shape[0]
+    if x_t.shape[2] > 1 and decode_nums > 1:
+        new_conv_state = torch.zeros((x_t.shape[2], x_t.shape[1], prev_conv_state.shape[2]+1), device=x_t.device, dtype=x_t.dtype)
+        for i in range(conv_state_indices.shape[0]):
+            # print(f"prev_conv_state[i, :, :] shape: {prev_conv_state[i, :, :].shape}")
+            # print(f"x_t[:, :, i] shape: {x_t[:, :, i].shape}")
+            temp = torch.concat([prev_conv_state[i:i+1, :, :], x_t[:, :, i:i+1]], dim=-1)
+            new_conv_state[i:i+1, :, :] = temp
+    else:
+        new_conv_state = torch.concat([prev_conv_state, x_t], dim=-1)
+
+    # weight = [width, dim]
+    # 是因为state_len==width-1且seq_len==1才成立的。。。需要优化
+    output = (new_conv_state * weight.transpose(0, 1).unsqueeze(0)).sum(dim=-1)
+    if bias is not None:
+        output.add_(bias)
+    # TODO: activation function should be configurable
+    output = F.silu(output).to(initial_dtype)
+
+    return output, new_conv_state[:decode_nums, :, 1:].transpose(1, 2).to(initial_dtype)
 
 class Qwen3NextSparseMoeBlock(nn.Module):
     def __init__(self, vllm_config: VllmConfig, prefix: str = ""):
@@ -231,6 +511,7 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
 
     def __init__(
         self,
+        vllm_config: VllmConfig,
         config: Qwen3NextConfig,
         model_config: ModelConfig | None = None,
         cache_config: CacheConfig | None = None,
@@ -276,6 +557,7 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
             prefix=f"{prefix}.conv1d",
         )
         self.conv1d.weight.data = self.conv1d.weight.data.unsqueeze(1)
+        self.conv1d_weight = None
 
         # projection of the input hidden states
         self.projection_size_qkvz = self.key_dim * 2 + self.value_dim * 2
@@ -314,6 +596,34 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
                 )
             },
         )
+        max_prefill_bs = vllm_config.scheduler_config.max_num_seqs
+        max_decode_bs = vllm_config.scheduler_config.max_num_seqs
+        mamba_cache_bs = max_decode_bs + max(8, max_decode_bs)
+        
+        if max_prefill_bs is not None:
+            mamba_cache_bs += max_prefill_bs
+        else:
+            mamba_cache_bs += max_decode_bs
+        
+        conv_state_shape = (mamba_cache_bs, 
+                            self.conv_kernel_size - 1,
+                            divide(self.conv_dim, self.tp_size)
+                            )
+        temporal_state_shape = (mamba_cache_bs,
+                                divide(self.num_v_heads, self.tp_size),
+                                self.head_k_dim, self.head_v_dim)
+
+        self.conv_state = torch.empty(conv_state_shape,
+                                      dtype=config.dtype,
+                                      device=self.conv1d.weight.device)
+        self.ssm_state = torch.empty(temporal_state_shape,
+                                     dtype=config.dtype,
+                                     device=self.conv1d.weight.device)
+        
+        self.chunk_size = 64
+        self.eye_constant = torch.eye(self.chunk_size,
+                                      dtype=torch.float32,
+                                      device=self.conv1d.weight.device)
 
         # selective projection used to make dt, B and C input dependant
 
@@ -331,12 +641,11 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
         set_weight_attrs(self.A_log, {"weight_loader": sharded_weight_loader(0)})
         set_weight_attrs(self.dt_bias, {"weight_loader": sharded_weight_loader(0)})
 
-        self.norm = RMSNormGated(
+        self.norm = HPURMSNormGated(
             self.head_v_dim,
             eps=self.layer_norm_epsilon,
             group_size=None,
             norm_before_gate=True,
-            device=current_platform.current_device(),
             dtype=config.dtype,
         )
 
@@ -394,8 +703,10 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
         # [b, sq, ng, (hn + hn + np/ng * hn + np/ng + np/ng)]
         # --> [b, sq, ng, hn], [b, sq, ng, hn], [b, sq, ng, np/ng * hn],
         #  [b, sq, ng, np/ng * hn], [b, sq, ng, np/ng], [b, sq, ng, np/ng]
-        (query, key, value, z) = torch.split(mixed_qkvz, split_arg_list_qkvz, dim=2)
-        (b, a) = torch.split(mixed_ba, split_arg_list_ba, dim=2)
+        # print(f"mixed_qkvz.shape: {mixed_qkvz.shape}, mixed_ba.shape: {mixed_ba.shape}")
+        # print(f"split section: {split_arg_list_qkvz} {split_arg_list_ba}")
+        (query, key, value, z) = torch.split(mixed_qkvz, split_arg_list_qkvz, dim=-1)
+        (b, a) = torch.split(mixed_ba, split_arg_list_ba, dim=-1)
 
         # [b, sq, ng, np/ng * hn] -> [b, sq, np, hn]
         value = value.reshape(value.size(0), -1, self.head_v_dim)
@@ -427,18 +738,19 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        output: torch.Tensor,
+        # output: torch.Tensor,
     ):
-        return torch.ops.vllm.gdn_attention(
-            hidden_states,
-            output,
-            self.prefix,
-        )
+        # return torch.ops.vllm.gdn_attention(
+        #     hidden_states,
+        #     output,
+        #     self.prefix,
+        # )
+        return self._forward(hidden_states)
 
     def _forward(
         self,
         hidden_states: torch.Tensor,
-        output: torch.Tensor,
+        # output: torch.Tensor,
     ):
         forward_context = get_forward_context()
         attn_metadata: AttentionMetadata = forward_context.attn_metadata
@@ -446,27 +758,31 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
         if attn_metadata is None:
             # V1 profile run
             return
+        
+        conv_state = self.conv_state
+        ssm_state = self.ssm_state
 
-        assert isinstance(attn_metadata, dict)
-        attn_metadata = attn_metadata[self.prefix]
-        assert isinstance(attn_metadata, GDNAttentionMetadata)
-        has_initial_state = attn_metadata.has_initial_state
-        spec_query_start_loc = attn_metadata.spec_query_start_loc
-        non_spec_query_start_loc = attn_metadata.non_spec_query_start_loc
-        spec_sequence_masks = attn_metadata.spec_sequence_masks
-        spec_token_indx = attn_metadata.spec_token_indx
-        non_spec_token_indx = attn_metadata.non_spec_token_indx
-        spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor  # noqa: E501
-        non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor  # noqa: E501
-        self_kv_cache = self.kv_cache[forward_context.virtual_engine]
-        conv_state = self_kv_cache[0].transpose(-1, -2)
-        ssm_state = self_kv_cache[1]
-        num_actual_tokens = attn_metadata.num_actual_tokens
-        num_accepted_tokens = attn_metadata.num_accepted_tokens
+        # print(f"attn_metadata in py: {attn_metadata}")
+        # assert isinstance(attn_metadata, dict)
+        # attn_metadata = attn_metadata[self.prefix]
+        # assert isinstance(attn_metadata, GDNAttentionMetadata)
+        # has_initial_state = attn_metadata.has_initial_state
+        # spec_query_start_loc = attn_metadata.spec_query_start_loc
+        # non_spec_query_start_loc = attn_metadata.non_spec_query_start_loc
+        # spec_sequence_masks = attn_metadata.spec_sequence_masks
+        # spec_token_indx = attn_metadata.spec_token_indx
+        # non_spec_token_indx = attn_metadata.non_spec_token_indx
+        # spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor  # noqa: E501
+        # non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor  # noqa: E501
+        # self_kv_cache = self.kv_cache[forward_context.virtual_engine]
+        # conv_state = self_kv_cache[0].transpose(-1, -2)
+        # ssm_state = self_kv_cache[1]
+        # num_actual_tokens = attn_metadata.num_actual_tokens
+        # num_accepted_tokens = attn_metadata.num_accepted_tokens
 
         # 1. Set up dimensions for reshapes later
-        projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states[:num_actual_tokens])
-        projected_states_ba, _ = self.in_proj_ba(hidden_states[:num_actual_tokens])
+        projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
+        projected_states_ba, _ = self.in_proj_ba(hidden_states)
         query, key, value, z, b, a = self.fix_query_key_value_ordering(
             projected_states_qkvz, projected_states_ba
         )
@@ -474,185 +790,359 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
             lambda x: rearrange(x, "l p d -> l (p d)"), (query, key, value)
         )
         mixed_qkv = torch.cat((query, key, value), dim=-1)
+        
+        mamba_cache_prefill_indices = attn_metadata.mamba_cache_prefill_indices
+        # 对于prefill阶段，输入会是[y_0, y_1, y_2, -1, ..., -1](prompt里3个token),
+        # 从最后取值显然不合理，所以需要index去提取相应的位置？
+        # 那么应该是prefill_lens，从后往前取后面的state_len个
+        # 但同样需要index，到时候方便存回cache。应该就要1个？
+        
+        
+        mamba_cache_decode_indices = attn_metadata.mamba_cache_decode_indices
+        # 对于decode而言，输入往往是[y_i, z_j, -1, ..., -1]这种形式(两组prompt, i, j都是最后的token位置)，
+        # 这时候用的是更新，同样需要index去取相应的conv state。这个应该是多个
+        
+        #对于conv state cache而言，这个应该要成为一个全局变量？因为每个matadata都是单独的，如果不存根本取不到
+        
 
-        # 2. Convolution sequence transformation
-        conv_weights = self.conv1d.weight.view(
-            self.conv1d.weight.size(0), self.conv1d.weight.size(2)
-        )
+        # torch.hpu.synchronize()
+        # 算了，先不考虑merged prefill，按一个一个来
+        
+        if self.conv1d_weight is None:
+            self.conv1d_weight = self.conv1d.weight.squeeze(1).transpose(
+                0, 1).flatten().reshape(self.conv_kernel_size,
+                                        self.conv_dim // self.tp_size).float()
+            del self.conv1d.weight
+        
+        
+        if attn_metadata.is_prompt:
+            actual_tokens, qkv_dim = mixed_qkv.shape
+            conv_state_indices = attn_metadata.conv_state_indices
+            prefill_conv_state = torch.index_select(
+                mixed_qkv.reshape(-1, qkv_dim),
+                dim=0,
+                index=conv_state_indices).reshape(1, -1, qkv_dim) # 目前bs=1
+            # 噢，用的是conv state indice，这个是啥规律来着？
+            # 这个conv idx被pad过吗？
+            conv_state.index_copy_(dim=0,
+                                   index=mamba_cache_prefill_indices,
+                                   source=prefill_conv_state)
+            # will fallback to cpu?
+            # 这里应该确实是index？but only 1 here
 
-        if spec_sequence_masks is not None:
-            if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
-                mixed_qkv_spec = mixed_qkv
-                mixed_qkv_non_spec = None
-            else:
-                mixed_qkv_spec = mixed_qkv.index_select(0, spec_token_indx)
-                mixed_qkv_non_spec = mixed_qkv.index_select(0, non_spec_token_indx)
+            # print(f"mixed_qkv.shape: {mixed_qkv.shape}, conv_state.shape: {conv_state.shape}")
+            mixed_qkv_with_pad = F.pad(mixed_qkv,
+                                       (0, 0, self.conv_kernel_size - 1, 0))
+            # print(f"mixed_qkv_with_pad.shape: {mixed_qkv_with_pad.shape} {mixed_qkv_with_pad.dtype}")
+            for idx in range(self.conv_kernel_size):
+                qkv_slice = mixed_qkv_with_pad[idx:(idx + actual_tokens), :]
+                conv1d_weight_slice = self.conv1d_weight[idx]
+                qkv_conv = qkv_slice * conv1d_weight_slice
+                if idx == 0:
+                    mixed_qkv_non_spec = qkv_conv
+                else:
+                    mixed_qkv_non_spec.add_(qkv_conv)
+
+            mixed_qkv_non_spec = F.silu(mixed_qkv_non_spec).to(self.config.dtype)
+            # print(f"mixed_qkv_non_spec.shape after F.silu: {mixed_qkv_non_spec.shape} {mixed_qkv_non_spec.dtype}")
+            # mixed_qkv_non_spec = F.conv1d(
+            #     mixed_qkv.unsqueeze(0).transpose(1, 2).contiguous(),
+            #     self.conv1d.weight.contiguous().float(),
+            #     bias=None,
+            #     padding=self.conv_kernel_size - 1,
+            #     groups=(self.conv_dim // self.tp_size))
+            # mixed_qkv_non_spec = F.silu(mixed_qkv_non_spec)
+            # mixed_qkv_non_spec = \
+            #     mixed_qkv_non_spec[:, :, :actual_tokens].transpose(1, 2).reshape(
+            #         actual_tokens, qkv_dim)
+
         else:
-            mixed_qkv_spec = None
-            mixed_qkv_non_spec = mixed_qkv
-
-        # 2.1: process the mutli-query part
-        if spec_sequence_masks is not None:
-            mixed_qkv_spec = causal_conv1d_update(
-                mixed_qkv_spec,
+            mixed_qkv_non_spec, cur_conv_state = torch_causal_conv1d_update(
+                mixed_qkv,
                 conv_state,
-                conv_weights,
+                self.conv1d_weight,
                 self.conv1d.bias,
-                self.activation,
-                conv_state_indices=spec_state_indices_tensor[:, 0][
-                    : attn_metadata.num_spec_decodes
-                ],
-                num_accepted_tokens=num_accepted_tokens,
-                query_start_loc=spec_query_start_loc,
-                max_query_len=spec_state_indices_tensor.size(-1),
-                validate_data=False,
+                conv_state_indices=mamba_cache_decode_indices,
             )
-
-        # 2.2: process the remaining part
-        if attn_metadata.num_prefills > 0:
-            mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
-            # - "cache_indices" updates the conv_state cache in positions
-            #   pointed to by "state_indices_tensor"
-            mixed_qkv_non_spec = causal_conv1d_fn(
-                mixed_qkv_non_spec_T,
-                conv_weights,
-                self.conv1d.bias,
-                activation=self.activation,
-                conv_states=conv_state,
-                has_initial_state=has_initial_state,
-                cache_indices=non_spec_state_indices_tensor,
-                query_start_loc=non_spec_query_start_loc,
-                metadata=attn_metadata,
-            ).transpose(0, 1)
-        elif attn_metadata.num_decodes > 0:
-            mixed_qkv_non_spec = causal_conv1d_update(
-                mixed_qkv_non_spec,
-                conv_state,
-                conv_weights,
-                self.conv1d.bias,
-                self.activation,
-                conv_state_indices=non_spec_state_indices_tensor[
-                    : attn_metadata.num_decodes
-                ],
-                validate_data=True,
-            )
-        else:
-            mixed_qkv_non_spec = None
-
-        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
-        query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(
-            mixed_qkv_non_spec
+            conv_state.index_copy_(0, mamba_cache_decode_indices,
+                                   cur_conv_state)
+            # will fallback to cpu?
+        
+        query, key, value = torch.split(
+            mixed_qkv_non_spec,
+            [
+                self.key_dim // self.tp_size,
+                self.key_dim // self.tp_size,
+                self.value_dim // self.tp_size,
+            ],
+            dim=-1,
         )
-
+        query_non_spec = query.reshape(1, query.shape[0], -1,
+                                       self.head_k_dim)
+        key_non_spec = key.reshape(1, key.shape[0], -1,
+                                   self.head_k_dim)
+        value_non_spec = value.reshape(1, value.shape[0], -1,
+                                       self.head_v_dim)
+        
         beta = b.sigmoid()
-        # g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
-        g = fused_gdn_gating(self.A_log, a, self.dt_bias)
-        g, beta = map(lambda x: rearrange(x, "l d -> 1 l d"), (g, beta))
+        g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
 
-        if spec_sequence_masks is not None:
-            if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
-                g_spec = g
-                beta_spec = beta
-                g_non_spec = None
-                beta_non_spec = None
-            else:
-                g_spec = g.index_select(1, spec_token_indx)
-                beta_spec = beta.index_select(1, spec_token_indx)
-                g_non_spec = g.index_select(1, non_spec_token_indx)
-                beta_non_spec = beta.index_select(1, non_spec_token_indx)
-        else:
-            g_spec = None
-            beta_spec = None
-            g_non_spec = g
-            beta_non_spec = beta
+        if self.num_v_heads // self.num_k_heads > 1:
+            query_non_spec = query_non_spec.repeat_interleave(
+                self.num_v_heads // self.num_k_heads, dim=2)
+            key_non_spec = key_non_spec.repeat_interleave(self.num_v_heads //
+                                                          self.num_k_heads,
+                                                          dim=2)
 
-        # 3. Recurrent attention
-
-        # 3.1: process the mutlti-query part
-        if spec_sequence_masks is not None:
-            core_attn_out_spec, last_recurrent_state = fused_recurrent_gated_delta_rule(
-                q=query_spec,
-                k=key_spec,
-                v=value_spec,
-                g=g_spec,
-                beta=beta_spec,
-                initial_state=ssm_state,
-                inplace_final_state=True,
-                cu_seqlens=spec_query_start_loc[: attn_metadata.num_spec_decodes + 1],
-                ssm_state_indices=spec_state_indices_tensor,
-                num_accepted_tokens=num_accepted_tokens,
-                use_qk_l2norm_in_kernel=True,
-            )
-        else:
-            core_attn_out_spec, last_recurrent_state = None, None
-
-        # 3.2: process the remaining part
-        if attn_metadata.num_prefills > 0:
-            initial_state = ssm_state[non_spec_state_indices_tensor].contiguous()
-            initial_state[~has_initial_state, ...] = 0
-            (
-                core_attn_out_non_spec,
-                last_recurrent_state,
-            ) = chunk_gated_delta_rule(
-                q=query_non_spec,
-                k=key_non_spec,
-                v=value_non_spec,
-                g=g_non_spec,
-                beta=beta_non_spec,
-                initial_state=initial_state,
-                output_final_state=True,
-                cu_seqlens=non_spec_query_start_loc,
-                head_first=False,
-                use_qk_l2norm_in_kernel=True,
-            )
-            # Init cache
-            ssm_state[non_spec_state_indices_tensor] = last_recurrent_state.to(
-                ssm_state.dtype
-            )
-        elif attn_metadata.num_decodes > 0:
-            core_attn_out_non_spec, last_recurrent_state = (
-                fused_recurrent_gated_delta_rule(
-                    q=query_non_spec,
-                    k=key_non_spec,
-                    v=value_non_spec,
-                    g=g_non_spec,
-                    beta=beta_non_spec,
-                    initial_state=ssm_state,
-                    inplace_final_state=True,
-                    cu_seqlens=non_spec_query_start_loc[
-                        : attn_metadata.num_decodes + 1
-                    ],
-                    ssm_state_indices=non_spec_state_indices_tensor,
+        if attn_metadata.is_prompt:
+            # Do we need to think about multiple prefills? like merged_prefill
+            core_attn_out, last_recurrent_state = (
+                torch_chunk_gated_delta_rule(
+                    query_non_spec,
+                    key_non_spec,
+                    value_non_spec,
+                    g=g.unsqueeze(0),
+                    beta=beta.unsqueeze(0),
+                    eye_constant=self.eye_constant,
+                    chunk_size=self.chunk_size,
+                    initial_state=None,
+                    output_final_state=True,
                     use_qk_l2norm_in_kernel=True,
-                )
-            )
+                ))
+            ssm_state.index_copy_(dim=0,
+                                  index=mamba_cache_prefill_indices,
+                                  source=last_recurrent_state)
         else:
-            core_attn_out_non_spec, last_recurrent_state = None, None
-
-        # Merge core attention output
-        if spec_sequence_masks is not None and core_attn_out_non_spec is not None:
-            core_attn_out = torch.empty(
-                (1, num_actual_tokens, *core_attn_out_spec.shape[2:]),
-                dtype=core_attn_out_non_spec.dtype,
-                device=core_attn_out_non_spec.device,
+            recurrent_state = torch.index_select(
+                ssm_state,
+                dim=0,
+                index=mamba_cache_decode_indices,
             )
-            core_attn_out.index_copy_(1, spec_token_indx, core_attn_out_spec)
-            core_attn_out.index_copy_(1, non_spec_token_indx, core_attn_out_non_spec)
-
-        elif spec_sequence_masks is not None:
-            core_attn_out = core_attn_out_spec
-        else:
-            core_attn_out = core_attn_out_non_spec
+            core_attn_out, last_recurrent_state = (
+                torch_recurrent_gated_delta_rule(
+                    query_non_spec,
+                    key_non_spec,
+                    value_non_spec,
+                    g=g.unsqueeze(0),
+                    beta=beta.unsqueeze(0),
+                    recurrent_state=recurrent_state,
+                    output_final_state=True,
+                    use_qk_l2norm_in_kernel=True,
+                ))
+            ssm_state.index_copy_(
+                dim=0,
+                index=mamba_cache_decode_indices,
+                source=last_recurrent_state,
+            )
 
         z_shape_og = z.shape
         # reshape input data into 2D tensor
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
         z = z.reshape(-1, z.shape[-1])
-        core_attn_out = self.norm(core_attn_out, z)
+        core_attn_out = self.norm(core_attn_out, z).to(hidden_states.dtype)
         core_attn_out = core_attn_out.reshape(z_shape_og)
-        core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
+        core_attn_out = core_attn_out.reshape(core_attn_out.shape[0], -1)
 
-        output[:num_actual_tokens], _ = self.out_proj(core_attn_out)
+        # print(f"core_attn_out.shape in deltanet: {core_attn_out.shape} {core_attn_out.device}")
+        # print(f"[rank {torch.distributed.get_rank()}] x.shape={core_attn_out.shape} x.numel={core_attn_out.numel} x.device={core_attn_out.device} x.dtype={core_attn_out.dtype}")
+        # print(f"[rank {torch.distributed.get_rank()}] weight.shape={self.out_proj.weight.shape} numel={self.out_proj.weight.numel()} device={self.out_proj.weight.device} \
+        #     dtype={self.out_proj.weight.dtype} requires_grad={self.out_proj.weight.requires_grad}")
+        # torch.hpu.synchronize()
+        output, _ = self.out_proj(core_attn_out)
+        return output
+        
+        # # 2. Convolution sequence transformation
+        # conv_weights = self.conv1d.weight.view(
+        #     self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+        # )
+
+        # if attn_metadata.is_prompt is not None:
+        #     if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
+        #         mixed_qkv_spec = mixed_qkv
+        #         mixed_qkv_non_spec = None
+        #     else:
+        #         mixed_qkv_spec = mixed_qkv.index_select(0, spec_token_indx)
+        #         mixed_qkv_non_spec = mixed_qkv.index_select(0, non_spec_token_indx)
+        # else:
+        #     mixed_qkv_spec = None
+        #     mixed_qkv_non_spec = mixed_qkv
+
+        # # 2.1: process the mutli-query part
+        # if spec_sequence_masks is not None:
+        #     mixed_qkv_spec = torch_causal_conv1d_update(
+        #         mixed_qkv_spec,
+        #         conv_state,
+        #         conv_weights,
+        #         self.conv1d.bias,
+        #         self.activation,
+        #         conv_state_indices=spec_state_indices_tensor[:, 0][
+        #             : attn_metadata.num_spec_decodes
+        #         ],
+        #         num_accepted_tokens=num_accepted_tokens,
+        #         query_start_loc=spec_query_start_loc,
+        #         max_query_len=spec_state_indices_tensor.size(-1),
+        #         validate_data=False,
+        #     )
+        # else:
+        #     mixed_qkv_non_spec, cur_conv_state = causal_conv1d_update(
+        #         mixed_qkv,
+        #         conv_state,
+        #         self.conv1d.weight.float(),
+        #         self.conv1d.bias,
+        #         self.activation,
+        #         conv_state_indices=mamba_cache_decode_indices,
+        #     )
+        #     conv_state.index_copy_(0, mamba_cache_decode_indices,
+        #                            cur_conv_state)
+
+        # # 2.2: process the remaining part
+        # if attn_metadata.num_prefills > 0:
+        #     mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
+        #     # - "cache_indices" updates the conv_state cache in positions
+        #     #   pointed to by "state_indices_tensor"
+        #     mixed_qkv_non_spec = causal_conv1d_fn(
+        #         mixed_qkv_non_spec_T,
+        #         conv_weights,
+        #         self.conv1d.bias,
+        #         activation=self.activation,
+        #         conv_states=conv_state,
+        #         has_initial_state=has_initial_state,
+        #         cache_indices=non_spec_state_indices_tensor,
+        #         query_start_loc=non_spec_query_start_loc,
+        #         metadata=attn_metadata,
+        #     ).transpose(0, 1)
+        # elif attn_metadata.num_decodes > 0:
+        #     mixed_qkv_non_spec = causal_conv1d_update(
+        #         mixed_qkv_non_spec,
+        #         conv_state,
+        #         conv_weights,
+        #         self.conv1d.bias,
+        #         self.activation,
+        #         conv_state_indices=non_spec_state_indices_tensor[
+        #             : attn_metadata.num_decodes
+        #         ],
+        #         validate_data=True,
+        #     )
+        # else:
+        #     mixed_qkv_non_spec = None
+
+        # query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
+        # query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(
+        #     mixed_qkv_non_spec
+        # )
+
+        # beta = b.sigmoid()
+        # # g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+        # g = fused_gdn_gating(self.A_log, a, self.dt_bias)
+        # g, beta = map(lambda x: rearrange(x, "l d -> 1 l d"), (g, beta))
+
+        # if spec_sequence_masks is not None:
+        #     if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
+        #         g_spec = g
+        #         beta_spec = beta
+        #         g_non_spec = None
+        #         beta_non_spec = None
+        #     else:
+        #         g_spec = g.index_select(1, spec_token_indx)
+        #         beta_spec = beta.index_select(1, spec_token_indx)
+        #         g_non_spec = g.index_select(1, non_spec_token_indx)
+        #         beta_non_spec = beta.index_select(1, non_spec_token_indx)
+        # else:
+        #     g_spec = None
+        #     beta_spec = None
+        #     g_non_spec = g
+        #     beta_non_spec = beta
+
+        # # 3. Recurrent attention
+
+        # # 3.1: process the mutlti-query part
+        # if spec_sequence_masks is not None:
+        #     core_attn_out_spec, last_recurrent_state = torch_recurrent_gated_delta_rule(
+        #         q=query_spec,
+        #         k=key_spec,
+        #         v=value_spec,
+        #         g=g_spec,
+        #         beta=beta_spec,
+        #         recurrent_state=last_recurrent_state,
+        #         # initial_state=ssm_state,
+        #         # inplace_final_state=True,
+        #         # cu_seqlens=spec_query_start_loc[: attn_metadata.num_spec_decodes + 1],
+        #         # ssm_state_indices=spec_state_indices_tensor,
+        #         # num_accepted_tokens=num_accepted_tokens,
+                
+        #         use_qk_l2norm_in_kernel=True,
+        #     )
+        # else:
+        #     core_attn_out_spec, last_recurrent_state = None, None
+
+        # # 3.2: process the remaining part
+        # if attn_metadata.num_prefills > 0:
+        #     initial_state = ssm_state[non_spec_state_indices_tensor].contiguous()
+        #     initial_state[~has_initial_state, ...] = 0
+        #     (
+        #         core_attn_out_non_spec,
+        #         last_recurrent_state,
+        #     ) = torch_chunk_gated_delta_rule(
+        #         q=query_non_spec,
+        #         k=key_non_spec,
+        #         v=value_non_spec,
+        #         g=g_non_spec,
+        #         beta=beta_non_spec,
+        #         initial_state=initial_state,
+        #         output_final_state=True,
+        #         cu_seqlens=non_spec_query_start_loc,
+        #         # head_first=False,
+        #         use_qk_l2norm_in_kernel=True,
+        #     )
+        #     # Init cache
+        #     ssm_state[non_spec_state_indices_tensor] = last_recurrent_state.to(
+        #         ssm_state.dtype
+        #     )
+        # elif attn_metadata.num_decodes > 0:
+        #     core_attn_out_non_spec, last_recurrent_state = (
+        #         torch_recurrent_gated_delta_rule(
+        #             q=query_non_spec,
+        #             k=key_non_spec,
+        #             v=value_non_spec,
+        #             g=g_non_spec,
+        #             beta=beta_non_spec,
+        #             recurrent_state=last_recurrent_state,
+        #             # initial_state=ssm_state,
+        #             # inplace_final_state=True,
+        #             # cu_seqlens=non_spec_query_start_loc[
+        #             #     : attn_metadata.num_decodes + 1
+        #             # ],
+        #             # ssm_state_indices=non_spec_state_indices_tensor,
+        #             use_qk_l2norm_in_kernel=True,
+        #         )
+        #     )
+        # else:
+        #     core_attn_out_non_spec, last_recurrent_state = None, None
+
+        # # Merge core attention output
+        # if spec_sequence_masks is not None and core_attn_out_non_spec is not None:
+        #     core_attn_out = torch.empty(
+        #         (1, num_actual_tokens, *core_attn_out_spec.shape[2:]),
+        #         dtype=core_attn_out_non_spec.dtype,
+        #         device=core_attn_out_non_spec.device,
+        #     )
+        #     core_attn_out.index_copy_(1, spec_token_indx, core_attn_out_spec)
+        #     core_attn_out.index_copy_(1, non_spec_token_indx, core_attn_out_non_spec)
+
+        # elif spec_sequence_masks is not None:
+        #     core_attn_out = core_attn_out_spec
+        # else:
+        #     core_attn_out = core_attn_out_non_spec
+
+        # z_shape_og = z.shape
+        # # reshape input data into 2D tensor
+        # core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
+        # z = z.reshape(-1, z.shape[-1])
+        # core_attn_out = self.norm(core_attn_out, z)
+        # core_attn_out = core_attn_out.reshape(z_shape_og)
+        # core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
+
+        # output[:num_actual_tokens], _ = self.out_proj(core_attn_out)
 
 
 class Qwen3NextAttention(nn.Module):
@@ -689,6 +1179,8 @@ class Qwen3NextAttention(nn.Module):
             config, "dual_chunk_attention_config", None
         )
         self.attn_output_gate = getattr(config, "attn_output_gate", True)
+        self.tp_size = get_tensor_model_parallel_world_size()
+        self.tp_rank = get_tensor_model_parallel_rank()
 
         self.qkv_proj = QKVParallelLinear(
             config.hidden_size,
@@ -704,9 +1196,25 @@ class Qwen3NextAttention(nn.Module):
             self.total_num_heads * self.head_dim,
             config.hidden_size,
             bias=False,
+            input_is_parallel=True,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        # self.out_proj = RowParallelLinear(
+        #     self.value_dim,
+        #     self.hidden_size,
+        #     bias=False,
+        #     input_is_parallel=True,
+        #     quant_config=quant_config,
+        #     prefix=f"{prefix}.out_proj",
+        # )
+        
+        # o_proj_in_size = self.total_num_heads * self.head_dim
+        # self.o_proj = torch.nn.Linear(o_proj_in_size, \
+        #                               config.hidden_size, bias=False)
+        
+        # self.out_weight = None
+        
 
         self.rotary_emb = get_rope(
             head_size=self.head_dim,
@@ -740,10 +1248,13 @@ class Qwen3NextAttention(nn.Module):
     def forward(
         self,
         positions: torch.Tensor,
-        output: torch.Tensor,
+        # output: torch.Tensor,
         hidden_states: torch.Tensor,
     ):
+        
+        seq, _ = hidden_states.shape
         qkv, _ = self.qkv_proj(hidden_states)
+        # torch.hpu.synchronize()
 
         if self.attn_output_gate:
             q_gate, k, v = qkv.split(
@@ -766,13 +1277,88 @@ class Qwen3NextAttention(nn.Module):
 
         q, k = self.rotary_emb(positions, q, k)
 
+        # torch.hpu.synchronize()
         attn_output = self.attn(q, k, v)
 
         if self.attn_output_gate:
             gate = torch.sigmoid(gate)
             attn_output = attn_output * gate
 
-        output[:], _ = self.o_proj(attn_output)
+        # torch.hpu.synchronize()
+        # print(f"attn_output.shape in attention: {attn_output.shape} {attn_output.device}")
+        # print(f"[rank {torch.distributed.get_rank()}] x.shape={attn_output.shape} x.numel={attn_output.numel} x.device={attn_output.device} attn_output.dtype={attn_output.dtype}")
+        # print(f"type of self.o_proj: {self.o_proj} {type(self.o_proj)}")
+        
+        
+        output, _ = self.o_proj(attn_output)
+        
+        # print(f"[rank {torch.distributed.get_rank()}] weight.shape={self.o_proj.weight.shape} numel={self.o_proj.weight.numel()} device={self.o_proj.weight.device} \
+        #     dtype={self.o_proj.weight.dtype} requires_grad={self.o_proj.weight.requires_grad}")
+        # attn_output = attn_output.reshape(-1, attn_output.shape[-1]).contiguous()
+        # output_dtype = attn_output.dtype
+        # attn_output += 0
+        # if self.out_weight is None:
+        #     if self.tp_size > 1:
+        #         self.out_weight = self.o_proj.weight.data.chunk(
+        #                 self.tp_size, dim=1)[self.tp_rank].contiguous()
+        #     else:
+        #         self.out_weight = self.o_proj.weight.data.contiguous()
+        #     del self.o_proj.weight
+        
+        
+        # output_parallel = torch.nn.functional.linear(
+        #     attn_output,
+        #     self.out_weight,
+        #     bias=None,
+        # )
+        # output_parallel = output_parallel.to(output_dtype)
+        
+        # output = tensor_model_parallel_all_reduce(output_parallel) if self.tp_size > 1 else output_parallel
+        # torch.hpu.synchronize()
+        
+        # return attn_output
+        return output
+
+    # def forward(
+    #     self,
+    #     positions: torch.Tensor,
+    #     hidden_states: torch.Tensor,
+    # ):
+    #     bs, seq, _ = hidden_states.shape
+    #     qkv, _ = self.qkv_proj(hidden_states)
+
+    #     if self.attn_output_gate:
+    #         q_gate, k, v = qkv.split(
+    #             [self.q_size * 2, self.kv_size, self.kv_size], dim=-1)
+    #         orig_shape = q_gate.shape[:-1]
+    #         q_gate = q_gate.view(*orig_shape, self.num_heads, -1)
+    #         q, gate = torch.chunk(q_gate, 2, dim=-1)
+    #         q = q.reshape(*orig_shape, -1)
+    #         gate = gate.reshape(*orig_shape, -1)
+    #     else:
+    #         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size],
+    #                             dim=-1)
+
+    #     q = self.q_norm(q.view(-1, self.num_heads, self.head_dim)).view(
+    #         -1, self.num_heads * self.head_dim)
+    #     k = self.k_norm(k.view(-1, self.num_kv_heads, self.head_dim)).view(
+    #         -1, self.num_kv_heads * self.head_dim)
+
+    #     q, k = self.rotary_emb(positions, q, k)
+
+    #     q = q.reshape(bs, seq, -1)
+    #     k = k.reshape(bs, seq, -1)
+
+    #     attn_output = self.attn(q, k, v)
+
+    #     if self.attn_output_gate:
+    #         gate = torch.sigmoid(gate)
+    #         attn_output = attn_output * gate
+
+    #     output, _ = self.o_proj(attn_output)
+
+    #     return output
+
 
 
 class Qwen3NextDecoderLayer(nn.Module):
@@ -795,6 +1381,7 @@ class Qwen3NextDecoderLayer(nn.Module):
 
         if self.layer_type == "linear_attention":
             self.linear_attn = Qwen3NextGatedDeltaNet(
+                vllm_config,
                 config,
                 model_config=model_config,
                 cache_config=cache_config,
@@ -865,27 +1452,30 @@ class Qwen3NextDecoderLayer(nn.Module):
         positions: torch.Tensor = None,
         **kwargs: object,
     ):
+        # print(f"hidden_states: {hidden_states.shape} residual: \
+            #   {residual.shape if residual is not None else None} positions: \
+            #   {positions.shape if positions is not None else None}")
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
-        self_attention_output = torch.empty_like(hidden_states)
+        # self_attention_output = torch.empty_like(hidden_states)
         if self.layer_type == "linear_attention":
-            self.linear_attn(
+            hidden_states = self.linear_attn(
                 hidden_states=hidden_states,
-                output=self_attention_output,
+                # output=self_attention_output,
             )
         elif self.layer_type == "full_attention":
-            self.self_attn(
+            hidden_states = self.self_attn(
                 hidden_states=hidden_states,
-                output=self_attention_output,
+                # output=self_attention_output,
                 positions=positions,
             )
         else:
             raise ValueError("Invalid layer_type")
-        hidden_states = self_attention_output
+        # hidden_states = self_attention_output
 
         if self.layer_scale:
             if len(hidden_states.shape) == 2:
@@ -1209,7 +1799,17 @@ class Qwen3NextForCausalLM(
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ):
-        hidden_states = self.model(
+        
+        # print(f"input_ids: {input_ids.shape} {input_ids.dtype} positions: {positions.shape} {positions.dtype} \
+        #       inputs_embeds: {inputs_embeds.shape if inputs_embeds is not None else None}")
+        if len(input_ids.shape) == 2 and input_ids.shape[0] == 1:
+            input_ids = input_ids.squeeze(0)
+        if positions is not None and len(positions.shape) == 2 and positions.shape[0] == 1:
+            positions = positions.squeeze(0)
+        if inputs_embeds is not None and len(inputs_embeds.shape) == 3 and \
+           inputs_embeds.shape[0] == 1:
+            inputs_embeds = inputs_embeds.squeeze(0)
+        hidden_states = self.model(    
             input_ids, positions, intermediate_tensors, inputs_embeds
         )
 

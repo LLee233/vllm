@@ -738,6 +738,9 @@ class Qwen3MoeForCausalLM(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        # print(f"input_ids: {input_ids.shape} positions: {positions.shape} \
+        # inputs_embeds: {inputs_embeds.shape if inputs_embeds is not None else None} intermediate_tensors: \
+        #     {intermediate_tensors.shape if intermediate_tensors is not None else None}")
         hidden_states = self.model(
             input_ids, positions, intermediate_tensors, inputs_embeds
         )

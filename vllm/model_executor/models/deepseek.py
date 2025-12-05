@@ -171,7 +171,12 @@ class DeepseekMoE(nn.Module):
         self.w2 = self.w2.view(len(w2), *w2s[0].shape)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        num_tokens, hidden_dim = hidden_states.shape
+        # print(f"hidden_states.shape: {hidden_states.shape}")
+        # hidden_states = hidden_states.squeeze(0)
+        if hidden_states.dim() == 3:
+            batch_size, num_tokens, hidden_dim = hidden_states.shape
+        else:
+            num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
         if self.config.n_shared_experts is not None:
             shared_output = self.shared_experts(hidden_states)
@@ -394,8 +399,11 @@ class DeepseekModel(nn.Module):
         else:
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
+        idx = 0
         for layer in islice(self.layers, self.start_layer, self.end_layer):
+            print(f"Processing layer: {idx}")
             hidden_states, residual = layer(positions, hidden_states, residual)
+            idx += 1
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
