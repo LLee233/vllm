@@ -1004,6 +1004,9 @@ if _is_cpu():
 if _build_custom_ops():
     ext_modules.append(CMakeExtension(name="vllm._C"))
 
+if _is_xpu() and os.environ.get("VLLM_ENGRAM_CPU", "0") == "1":
+    ext_modules.append(CMakeExtension(name="vllm._engram_cpu"))
+
 package_data = {
     "vllm": [
         "py.typed",

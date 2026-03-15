@@ -15,6 +15,7 @@ endif()
 #
 set(ENABLE_X86_ISA $ENV{VLLM_CPU_X86})
 set(ENABLE_ARM_BF16 $ENV{VLLM_CPU_ARM_BF16})
+# set(ENABLE_ENGRAM_CPU $ENV{VLLM_ENGRAM_CPU})
 
 include_directories("${CMAKE_SOURCE_DIR}/csrc")
 
@@ -353,6 +354,9 @@ if (ENABLE_X86_ISA)
         "csrc/cpu/sgl-kernels/moe.cpp"
         "csrc/cpu/sgl-kernels/moe_int8.cpp"
         "csrc/cpu/sgl-kernels/moe_fp8.cpp"
+        "csrc/cpu/sgl-kernels/engram.cpp"
+        "csrc/cpu/sgl-kernels/norm.cpp"
+        "csrc/cpu/sgl-kernels/mamba/conv.cpp"
         "csrc/cpu/shm.cpp"
         "csrc/cpu/cpu_wna16.cpp"
         "csrc/cpu/cpu_fused_moe.cpp"
@@ -368,6 +372,8 @@ if (ENABLE_X86_ISA)
         "csrc/moe/dynamic_4bit_int_moe_cpu.cpp") 
 
     set(VLLM_EXT_SRC_AVX2 
+        "csrc/cpu/sgl-kernels/engram.cpp"
+        "csrc/cpu/sgl-kernels/norm.cpp"
         "csrc/cpu/utils.cpp"
         "csrc/cpu/cpu_attn.cpp"
         "csrc/cpu/torch_bindings.cpp"

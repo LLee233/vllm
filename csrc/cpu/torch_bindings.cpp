@@ -281,6 +281,76 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
            &int8_scaled_mm_with_quant);
 #endif
 
+// #if defined(__AVX512BF16__) && defined(__AVX512F__) && defined(__AVX512VNNI__)
+//   ops.def(
+//     "engram_forward_cpu("
+//     "Tensor(a) hidden_states, "
+//     "Tensor(a) input_ids, "
+//     "Tensor(a) lookup_table, "
+//     "Tensor(a) multipliers, "
+//     "Tensor(a) vocab_sizes, "
+//     "Tensor(a) offsets, "
+//     "Tensor(a) embedding_weight, "
+//     "Tensor(a) value_proj_weight, "
+//     "Tensor(a) value_proj_bias, "
+//     "Tensor(a) key_proj_weight, "
+//     "Tensor(a) key_proj_bias, "
+//     "Tensor(a) norm1_weight, "
+//     "Tensor(a) norm2_weight, "
+//     "Tensor(a) conv_norm_weight, "
+//     "Tensor(a) conv_weight, "
+//     "int pad_id, "
+//     "int max_ngram_size, "
+//     "int n_head_per_ngram, "
+//     "int kernel_size, "
+//     "int dilation, "
+//     "float gate_norm_eps, "
+//     "float conv_norm_eps, "
+//     "bool is_vnni, "
+//     "bool silu_activation) -> Tensor");
+//   ops.impl("engram_forward_cpu", torch::kCPU, &engram_forward_cpu);
+//   ops.def(
+//     "fused_gating_cpu("
+//     "Tensor(a) keys, "
+//     "Tensor(a) queries, "
+//     "Tensor(a) value_proj, "
+//     "Tensor(a) norm1_w, "
+//     "Tensor(a) norm2_w, "
+//     "Tensor(a) conv_norm_w, "
+//     "float gate_norm_eps, "
+//     "float conv_norm_eps) -> (Tensor, Tensor)");
+//   ops.impl("fused_gating_cpu", torch::kCPU, &fused_gating_cpu);
+//   ops.def("causal_conv1d_weight_pack(Tensor(a) weight) -> Tensor");
+//   ops.impl("causal_conv1d_weight_pack", torch::kCPU, &causal_conv1d_weight_pack);
+//   ops.def("causal_conv1d_fwd_cpu("
+//         "Tensor(a) x, "
+//         "Tensor(a) weight, "
+//         "Tensor(a)? bias, "
+//         "Tensor(a)? conv_states, "
+//         "Tensor(a)? query_start_loc, "
+//         "Tensor(a)? cache_indices, "
+//         "Tensor(a)? has_initial_state, "
+//         "bool silu_activation, "
+//         "int pad_slot_id, "
+//         "bool is_vnni, "
+//         "int dilation) -> Tensor");
+//   ops.impl("causal_conv1d_fwd_cpu", torch::kCPU, &causal_conv1d_fwd_cpu);
+//   ops.def("causal_conv1d_fwd_fused_cpu("
+//         "Tensor(a) x, "
+//         "Tensor(a) weight, "
+//         "Tensor(a)? bias, "
+//         "Tensor(a)? residual, "
+//         "Tensor(a)? conv_states, "
+//         "Tensor(a)? query_start_loc, "
+//         "Tensor(a)? cache_indices, "
+//         "Tensor(a)? has_initial_state, "
+//         "bool silu_activation, "
+//         "int pad_slot_id, "
+//         "bool is_vnni, "
+//         "int dilation) -> Tensor");
+//   ops.impl("causal_conv1d_fwd_fused_cpu", torch::kCPU, &causal_conv1d_fwd_fused_cpu);
+// #endif
+
   // CPU attention kernels
   ops.def(
       "get_scheduler_metadata(int num_req, int num_heads_q, int num_heads_kv, "
