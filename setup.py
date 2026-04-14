@@ -1030,6 +1030,9 @@ if _build_custom_ops():
     if _is_cuda():
         ext_modules.append(CMakeExtension(name="vllm._C_stable_libtorch"))
 
+if _is_xpu() and os.environ.get("VLLM_ENGRAM_CPU", "0") == "1":
+    ext_modules.append(CMakeExtension(name="vllm._engram_cpu"))
+
 package_data = {
     "vllm": [
         "py.typed",

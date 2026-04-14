@@ -109,11 +109,18 @@ if (NOT VLLM_TARGET_DEVICE STREQUAL "cuda" AND
     NOT VLLM_TARGET_DEVICE STREQUAL "rocm")
     if (VLLM_TARGET_DEVICE STREQUAL "cpu")
         include(${CMAKE_CURRENT_LIST_DIR}/cmake/cpu_extension.cmake)
+    elseif(VLLM_TARGET_DEVICE STREQUAL "xpu")
+        set(ENABLE_ENGRAM_CPU $ENV{VLLM_ENGRAM_CPU})
+        if (ENABLE_ENGRAM_CPU)
+            message(STATUS "VLLM_ENGRAM_CPU=1: building Engram CPU extension alongside XPU")
+            include(${CMAKE_CURRENT_LIST_DIR}/cmake/engram_cpu_extension.cmake)
+        endif()
     else()
         return()
     endif()
     return()
 endif()
+
 
 #
 # Set up GPU language and check the torch version and warn if it isn't
