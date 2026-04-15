@@ -233,7 +233,7 @@ at::Tensor engram_forward_cpu(
       c10::nullopt,    /* has_initial_state */
       silu_activation, /* silu_activation */
       0,               /* pad_slot_id */
-      is_vnni,         /* is_vnni*/
+      true,         /* is_vnni: python already handles packing */
       dilation /* dilation */);
 
   auto y = y_bct.transpose(1, 2).reshape({B, T, H, D}).contiguous();

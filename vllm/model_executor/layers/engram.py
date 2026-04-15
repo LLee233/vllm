@@ -8,7 +8,9 @@ from sympy import isprime
 from tokenizers import Regex, normalizers
 from transformers import AutoTokenizer
 import vllm._engram_cpu
+import concurrent.futures
 
+_engram_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
 
 def engram_forward(
     hidden_states: torch.Tensor,
@@ -579,3 +581,20 @@ class EngramCPU(nn.Module):
             is_vnni=self.is_vnni,
             silu_activation=silu_activation,
         )
+
+class AsyncEngramCPU:
+    def __init__(self, engram_cpu: EngramCPU):
+        self._cpu = engram_cpu
+
+    def launch(self, hidden_states: torch.Tensor, input_ids: torch.Tensor):
+        """在 Transformer 层开始前异步提交 Engram CPU 计算"""
+        # 必须先 pin_memory / 提前复制，避免 tensor 被修改
+        hs_cpu = hidden_states.detach().cpu()
+        ids_cpu = input_ids.detach().cpu()
+        self._future = _engram_executor.submit(
+            self._cpu, hs_cpu, ids_cpu
+        )
+
+    def sync(self) -> torch.Tensor:
+        """在 merge 点同步取结果"""
+        return self._future.result()
