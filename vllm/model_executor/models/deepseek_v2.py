@@ -1221,6 +1221,21 @@ class DeepseekV2Model(nn.Module):
         )
 
         self.aux_hidden_state_layers = tuple[int, ...]()
+        if hasattr(config, "engram_config"):
+            from vllm.model_executor.layers.engram import AsyncEngramCPU, EngramCPU, BackBoneConfig
+            self.async_engrams = {}
+            for lid in config.engram_config.layer_ids:
+                backbone_config = BackBoneConfig()
+                cpu_module = EngramCPU(config.engram_config, backbone_config, lid)
+                self.async_engrams[lid] = AsyncEngramCPU(cpu_module)
+        else:
+            from vllm.model_executor.layers.engram import AsyncEngramCPU, EngramCPU, BackBoneConfig, EngramConfig
+            self.async_engrams = {}
+            config.engram_config = EngramConfig()
+            for lid in config.engram_config.layer_ids:
+                backbone_config = BackBoneConfig()
+                cpu_module = EngramCPU(config.engram_config, backbone_config, lid)
+                self.async_engrams[lid] = AsyncEngramCPU(cpu_module)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -1247,6 +1262,19 @@ class DeepseekV2Model(nn.Module):
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
+        
+        for idx, layer in enumerate(
+            islice(self.layers, self.start_layer, self.end_layer),
+            start=self.start_layer,
+        ):
+            if idx in self.async_engrams:
+                self.async_engrams[idx].launch(hidden_states, input_ids)
+            
+            hidden_states, residual = layer(positions, hidden_states, residual)
+            
+            if idx in self.async_engrams:
+                engram_out = self.async_engrams[idx].sync()
+                residual += engram_out.to(residual.device)
 
         # Compute llama 4 scaling once per forward pass if enabled
         llama_4_scaling_config = getattr(self.config, "llama_4_scaling", None)
