@@ -159,7 +159,7 @@ class TritonInt8ScaledMMLinearKernel(CutlassInt8ScaledMMLinearKernel):
 class TritonFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
     @classmethod
     def is_supported(cls, compute_capability=None):
-        if not current_platform.is_cuda_alike():
+        if not current_platform.is_cuda_alike() and not current_platform.is_xpu():
             return False, "only cuda like devices are supported."
         return True, None
 

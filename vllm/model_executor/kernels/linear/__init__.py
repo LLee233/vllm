@@ -199,6 +199,9 @@ _POSSIBLE_FP8_BLOCK_KERNELS: dict[
         AiterFp8BlockScaledMMKernel,
         TritonFp8BlockScaledMMKernel,
     ],
+    PlatformEnum.XPU: [
+        TritonFp8BlockScaledMMKernel,
+    ],
 }
 
 _POSSIBLE_WFP8A16_KERNELS: dict[PlatformEnum, list[type[FP8ScaledMMLinearKernel]]] = {
